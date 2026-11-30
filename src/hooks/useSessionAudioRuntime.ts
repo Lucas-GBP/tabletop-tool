@@ -14,18 +14,24 @@ import type {
   PlaybackInfo,
   SceneAudioRuntimeSnapshot,
 } from "@/tools/audio-mixer";
+import type {
+  CompositionLayerId,
+  PlaybackId,
+  SceneId,
+  SceneLevelId,
+} from "@/types";
 
 interface LoadedAudio {
   library: AudioLibraryDto;
-  scenes: Map<string, SceneAudioConfigurationDto>;
-  levels: Map<string, SceneLevelAudioConfigurationDto>;
+  scenes: Map<SceneId, SceneAudioConfigurationDto>;
+  levels: Map<SceneLevelId, SceneLevelAudioConfigurationDto>;
 }
 
 export function useSessionAudioRuntime(
   session: SessionDto,
   scenes: readonly SceneDto[],
-  currentSceneId: string | undefined,
-  currentLevelId: string | undefined,
+  currentSceneId: SceneId | undefined,
+  currentLevelId: SceneLevelId | undefined,
 ) {
   const [loaded, setLoaded] = useState<LoadedAudio | null>(null);
   const [loading, setLoading] = useState(true);
@@ -36,7 +42,9 @@ export function useSessionAudioRuntime(
   const [error, setError] = useState<RuntimeError | null>(null);
   const [diagnostics, setDiagnostics] = useState<RuntimeError[]>([]);
   const [masterVolumeDb, setMasterVolumeDb] = useState(0);
+  const [persistedMasterVolumeDb, setPersistedMasterVolumeDb] = useState(0);
   const mixerRef = useRef<AudioMixer | null>(null);
+  const mixerDefinitionsRef = useRef<AudioLibraryDto | null>(null);
   const sceneRuntimeRef = useRef<SceneAudioRuntime | null>(null);
   const startedRef = useRef(false);
   const mountedRef = useRef(true);
@@ -66,26 +74,48 @@ export function useSessionAudioRuntime(
       if (!cancelled) setLoading(true);
     });
     const sessionScenes = scenes.filter((scene) => sceneIds.includes(scene.id));
+    const levels = sessionScenes.flatMap((scene) => scene.levels);
     void Promise.all([
       api.listAudioLibrary(),
-      ...sessionScenes.map((scene) => api.getSceneAudioConfiguration(scene.id)),
-      ...sessionScenes.flatMap((scene) =>
-        scene.levels.map((level) =>
-          api.getSceneLevelAudioConfiguration(level.id),
-        ),
+      Promise.allSettled(
+        sessionScenes.map((scene) => api.getSceneAudioConfiguration(scene.id)),
+      ),
+      Promise.allSettled(
+        levels.map((level) => api.getSceneLevelAudioConfiguration(level.id)),
       ),
     ])
-      .then((values) => {
+      .then(([library, sceneResults, levelResults]) => {
         if (cancelled) return;
-        const library = values[0];
-        const sceneCount = sessionScenes.length;
-        const sceneConfigurations = values.slice(
-          1,
-          1 + sceneCount,
-        ) as SceneAudioConfigurationDto[];
-        const levelConfigurations = values.slice(
-          1 + sceneCount,
-        ) as SceneLevelAudioConfigurationDto[];
+        const hadPartialFailures =
+          sceneResults.some((result) => result.status === "rejected") ||
+          levelResults.some((result) => result.status === "rejected");
+        const sceneConfigurations = sceneResults.map((result, index) => {
+          const scene = sessionScenes[index]!;
+          if (result.status === "fulfilled") return result.value;
+          report(result.reason, {
+            code: "AUDIO_SCENE_CONFIGURATION_LOAD_FAILED",
+            message: `O áudio de ${scene.name} não pôde ser carregado.`,
+            operation: "load_scene_audio_configuration",
+            entityId: scene.id,
+            recoverable: true,
+          });
+          return emptySceneConfiguration(scene.id);
+        });
+        const levelConfigurations = levelResults.map((result, index) => {
+          const level = levels[index]!;
+          if (result.status === "fulfilled") return result.value;
+          report(result.reason, {
+            code: "AUDIO_LEVEL_CONFIGURATION_LOAD_FAILED",
+            message: `O áudio do nível ${level.name} não pôde ser carregado.`,
+            operation: "load_scene_level_audio_configuration",
+            entityId: level.id,
+            recoverable: true,
+          });
+          return {
+            sceneLevelId: level.id,
+            disabledLayerIds: [],
+          };
+        });
         setLoaded({
           library,
           scenes: new Map(
@@ -96,9 +126,17 @@ export function useSessionAudioRuntime(
           ),
         });
         setMasterVolumeDb(library.settings.masterVolumeDb);
-        setError(null);
+        setPersistedMasterVolumeDb(library.settings.masterVolumeDb);
+        if (!hadPartialFailures) setError(null);
       })
       .catch((cause: unknown) => {
+        if (cancelled) return;
+        sceneRuntimeRef.current?.dispose();
+        mixerRef.current?.dispose();
+        sceneRuntimeRef.current = null;
+        mixerRef.current = null;
+        mixerDefinitionsRef.current = null;
+        setLoaded(null);
         report(cause, {
           code: "AUDIO_CONFIGURATION_LOAD_FAILED",
           message: "Não foi possível carregar o áudio desta sessão.",
@@ -118,6 +156,13 @@ export function useSessionAudioRuntime(
   useEffect(() => {
     if (!loaded || !currentSceneId || !currentLevelId) return;
     let mixer = mixerRef.current;
+    if (mixer && mixerDefinitionsRef.current !== loaded.library) {
+      sceneRuntimeRef.current?.dispose();
+      mixer.dispose();
+      sceneRuntimeRef.current = null;
+      mixerRef.current = null;
+      mixer = null;
+    }
     if (!mixer) {
       mixer = new AudioMixer({
         definitions: loaded.library,
@@ -125,6 +170,7 @@ export function useSessionAudioRuntime(
         resolveFilePath: api.resolveAssetPath,
       });
       mixerRef.current = mixer;
+      mixerDefinitionsRef.current = loaded.library;
     }
 
     let sceneRuntime = sceneRuntimeRef.current;
@@ -201,6 +247,44 @@ export function useSessionAudioRuntime(
   }, []);
 
   useEffect(() => {
+    if (!loaded || masterVolumeDb === persistedMasterVolumeDb) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .updateAudioMixerSettings(masterVolumeDb)
+        .then((library) => {
+          if (cancelled || !mountedRef.current) return;
+          setPersistedMasterVolumeDb(library.settings.masterVolumeDb);
+          setLoaded((current) =>
+            current
+              ? {
+                  ...current,
+                  library: {
+                    ...current.library,
+                    settings: library.settings,
+                  },
+                }
+              : current,
+          );
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return;
+          report(cause, {
+            code: "AUDIO_SETTINGS_SAVE_FAILED",
+            message: "Não foi possível salvar o volume geral.",
+            operation: "save_master_volume",
+            entityId: session.id,
+            recoverable: true,
+          });
+        });
+    }, 500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [loaded, masterVolumeDb, persistedMasterVolumeDb, report, session.id]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -208,6 +292,7 @@ export function useSessionAudioRuntime(
       mixerRef.current?.dispose();
       sceneRuntimeRef.current = null;
       mixerRef.current = null;
+      mixerDefinitionsRef.current = null;
       startedRef.current = false;
     };
   }, []);
@@ -284,6 +369,7 @@ export function useSessionAudioRuntime(
     error,
     diagnostics,
     masterVolumeDb,
+    persistedMasterVolumeDb,
     activate,
     playCue,
     changeMasterVolume: (value: number) => {
@@ -294,19 +380,19 @@ export function useSessionAudioRuntime(
         (_sceneRuntime, mixer) => mixer.setMasterVolumeDb(value),
       );
     },
-    setLayerOverride: (layerId: string, enabled: boolean | null) =>
+    setLayerOverride: (layerId: CompositionLayerId, enabled: boolean | null) =>
       execute("set_audio_layer_override", layerId, (sceneRuntime) =>
         sceneRuntime.setLayerOverride(layerId, enabled),
       ),
-    pause: (id: string) =>
+    pause: (id: PlaybackId) =>
       execute("pause_playback", id, (_sceneRuntime, mixer) => mixer.pause(id)),
-    resume: (id: string) =>
+    resume: (id: PlaybackId) =>
       execute("resume_playback", id, (_sceneRuntime, mixer) =>
         mixer.resume(id),
       ),
-    stop: (id: string) =>
+    stop: (id: PlaybackId) =>
       execute("stop_playback", id, (_sceneRuntime, mixer) => mixer.stop(id)),
-    finish: (id: string) =>
+    finish: (id: PlaybackId) =>
       execute("finish_playback", id, (_sceneRuntime, mixer) =>
         mixer.finish(id),
       ),
@@ -328,3 +414,12 @@ export function useSessionAudioRuntime(
 export type SessionAudioRuntimeController = ReturnType<
   typeof useSessionAudioRuntime
 >;
+
+function emptySceneConfiguration(sceneId: SceneId): SceneAudioConfigurationDto {
+  return {
+    sceneId,
+    audioObjectIds: [],
+    audioListIds: [],
+    audioCompositionIds: [],
+  };
+}

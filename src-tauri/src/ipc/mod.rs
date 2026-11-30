@@ -31,6 +31,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
         settings::get_app_settings,
         settings::configure_asset_directory,
         audio::resolve_asset_path,
+        audio::get_audio_peaks,
         audio::create_audio_object,
         audio::update_audio_object,
         audio::delete_audio_object,

@@ -24,6 +24,7 @@ pub enum AudioApplicationError {
     Validation(AudioValidationError),
     Repository(AudioRepositoryError),
     FileSystem(io::Error),
+    Decode(String),
     MissingAudioFile(String),
     InvalidAssetDirectory,
     InvalidReference(&'static str),
@@ -38,6 +39,7 @@ impl fmt::Display for AudioApplicationError {
             Self::FileSystem(error) => {
                 write!(formatter, "audio filesystem operation failed: {error}")
             }
+            Self::Decode(error) => write!(formatter, "audio decoding failed: {error}"),
             Self::MissingAudioFile(id) => write!(formatter, "audio file {id} is unavailable"),
             Self::InvalidAssetDirectory => {
                 formatter.write_str("asset directory does not exist or is not a directory")
@@ -90,15 +92,17 @@ pub async fn list(state: &AppState) -> Result<AudioLibrary, AudioApplicationErro
         .await
         .map_err(AudioRepositoryError::Database)?
         .asset_directory;
-    library.files = match library.asset_directory.as_deref() {
-        Some(directory) if Path::new(directory).is_dir() => {
+    let scan = match library.asset_directory.as_deref() {
+        Some(directory) => {
             let root = PathBuf::from(directory);
             tokio::task::spawn_blocking(move || assets::scan_audio_directory(&root))
                 .await
-                .map_err(|error| io::Error::other(format!("asset scan task failed: {error}")))??
+                .map_err(|error| io::Error::other(format!("asset scan task failed: {error}")))?
         }
-        _ => Vec::new(),
+        _ => assets::AudioAssetScanResult::default(),
     };
+    library.files = scan.assets;
+    library.scan_warnings = scan.warnings;
     Ok(library)
 }
 
@@ -144,6 +148,19 @@ pub async fn resolve_asset_path(
     }
     Ok(path)
 }
+
+pub async fn get_audio_peaks(
+    state: &AppState,
+    relative_path: &str,
+    peak_count: usize,
+) -> Result<assets::AudioPeaks, AudioApplicationError> {
+    let path = resolve_asset_path(state, relative_path).await?;
+    tokio::task::spawn_blocking(move || assets::extract_audio_peaks(&path, peak_count))
+        .await
+        .map_err(|error| io::Error::other(format!("peak extraction task failed: {error}")))?
+        .map_err(|error| AudioApplicationError::Decode(error.to_string()))
+}
+
 pub async fn create_audio_object(
     state: &AppState,
     definition: AudioObjectDefinition,
@@ -180,6 +197,7 @@ async fn reload_with_assets(
     let mut updated = load_cached(connection).await?;
     updated.asset_directory = current.asset_directory;
     updated.files = current.files;
+    updated.scan_warnings = current.scan_warnings;
     Ok(updated)
 }
 

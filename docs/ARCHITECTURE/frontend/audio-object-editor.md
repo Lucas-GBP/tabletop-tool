@@ -62,7 +62,9 @@ replace its asset. Waveform and preview stay disabled until a source resolves.
 
 ## Waveform
 
-The selected audio asset is decoded in the frontend and represented as a waveform.
+The selected audio asset is decoded incrementally by Rust and represented as a
+waveform from compact peak bins returned through IPC. The WebView does not retain
+a complete decoded `AudioBuffer` only for visualization.
 
 The visualization should use reduced peak data rather than rendering every sample.
 
@@ -73,10 +75,10 @@ audio file
    ↓
 Web Audio decode
    ↓
-AudioBuffer
-   ↓
-peak extraction / downsampling
-   ↓
+asset file
+↓
+Rust decode + bounded peak extraction
+↓
 waveform
 ```
 

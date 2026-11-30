@@ -26,6 +26,7 @@ export const commands = {
 	getAppSettings: () => typedError<AppSettingsDto, AppErrorDto>(__TAURI_INVOKE("get_app_settings")),
 	configureAssetDirectory: (directory: string) => typedError<AppSettingsDto, AppErrorDto>(__TAURI_INVOKE("configure_asset_directory", { directory })),
 	resolveAssetPath: (relativePath: string) => typedError<string, AppErrorDto>(__TAURI_INVOKE("resolve_asset_path", { relativePath })),
+	getAudioPeaks: (relativePath: string, peakCount: number) => typedError<AudioPeaksDto, AppErrorDto>(__TAURI_INVOKE("get_audio_peaks", { relativePath, peakCount })),
 	createAudioObject: (input: AudioObjectInputDto) => typedError<AudioLibraryDto, AppErrorDto>(__TAURI_INVOKE("create_audio_object", { input })),
 	updateAudioObject: (audioObjectId: string, input: AudioObjectInputDto) => typedError<AudioLibraryDto, AppErrorDto>(__TAURI_INVOKE("update_audio_object", { audioObjectId, input })),
 	deleteAudioObject: (audioObjectId: string) => typedError<AudioLibraryDto, AppErrorDto>(__TAURI_INVOKE("delete_audio_object", { audioObjectId })),
@@ -65,6 +66,11 @@ export type AudioAssetDto = {
 	sizeBytes: number,
 };
 
+export type AudioAssetScanWarningDto = {
+	code: string,
+	path: string,
+};
+
 export type AudioCompositionDto = {
 	id: string,
 	name: string,
@@ -79,6 +85,7 @@ export type AudioCompositionInputDto = {
 export type AudioLibraryDto = {
 	assetDirectory: string | null,
 	files: AudioAssetDto[],
+	scanWarnings: AudioAssetScanWarningDto[],
 	objects: AudioObjectDto[],
 	lists: AudioListDto[],
 	compositions: AudioCompositionDto[],
@@ -144,6 +151,11 @@ export type AudioObjectInputDto = {
 	fadeInDurationUs: number,
 	fadeOutDurationUs: number,
 	loopCrossfadeDurationUs: number | null,
+};
+
+export type AudioPeaksDto = {
+	durationUs: number,
+	peaks: (number | null)[],
 };
 
 export type CampaignDto = {

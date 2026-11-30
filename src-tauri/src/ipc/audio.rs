@@ -1,7 +1,7 @@
 use super::error::{audio_application_error, parse_audio_id, AppErrorDto};
 use crate::{
     application::{self, AppState},
-    assets::AudioAsset,
+    assets::{AudioAsset, AudioAssetScanWarning},
     audio::{
         AudioComposition, AudioList, AudioListSelectionMode, AudioObject, AudioObjectDefinition,
         CompositionLayerDefinition, DisableBehavior, LayerExecution, LayerSource, LoopRegion,
@@ -17,10 +17,18 @@ use tauri::State;
 pub struct AudioLibraryDto {
     pub asset_directory: Option<String>,
     pub files: Vec<AudioAssetDto>,
+    pub scan_warnings: Vec<AudioAssetScanWarningDto>,
     pub objects: Vec<AudioObjectDto>,
     pub lists: Vec<AudioListDto>,
     pub compositions: Vec<AudioCompositionDto>,
     pub settings: AudioMixerSettingsDto,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioAssetScanWarningDto {
+    pub code: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Serialize, Type)]
@@ -34,6 +42,14 @@ pub struct AudioAssetDto {
     pub duration_us: i64,
     #[specta(type = specta_typescript::Number)]
     pub size_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPeaksDto {
+    #[specta(type = specta_typescript::Number)]
+    pub duration_us: i64,
+    pub peaks: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Type)]
@@ -271,6 +287,23 @@ pub(crate) async fn resolve_asset_path(
         .await
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| audio_application_error("resolve_asset_path", error))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn get_audio_peaks(
+    state: State<'_, AppState>,
+    relative_path: String,
+    peak_count: u32,
+) -> Result<AudioPeaksDto, AppErrorDto> {
+    let peak_count = usize::try_from(peak_count).unwrap_or(2_000);
+    application::audio::get_audio_peaks(&state, &relative_path, peak_count)
+        .await
+        .map(|result| AudioPeaksDto {
+            duration_us: result.duration_us,
+            peaks: result.peaks.into_iter().map(f64::from).collect(),
+        })
+        .map_err(|error| audio_application_error("get_audio_peaks", error))
 }
 
 #[tauri::command]
@@ -598,6 +631,11 @@ fn library_dto(library: AudioLibrary) -> AudioLibraryDto {
     AudioLibraryDto {
         asset_directory: library.asset_directory,
         files: library.files.into_iter().map(file_dto).collect(),
+        scan_warnings: library
+            .scan_warnings
+            .into_iter()
+            .map(scan_warning_dto)
+            .collect(),
         objects: library.objects.into_iter().map(object_dto).collect(),
         lists: library.lists.into_iter().map(list_dto).collect(),
         compositions: library
@@ -608,6 +646,13 @@ fn library_dto(library: AudioLibrary) -> AudioLibraryDto {
         settings: AudioMixerSettingsDto {
             master_volume_db: library.settings.master_volume_db,
         },
+    }
+}
+
+fn scan_warning_dto(warning: AudioAssetScanWarning) -> AudioAssetScanWarningDto {
+    AudioAssetScanWarningDto {
+        code: warning.code.to_owned(),
+        path: warning.path,
     }
 }
 

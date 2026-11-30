@@ -207,6 +207,12 @@ pub(super) fn audio_application_error(
             false,
             None,
         ),
+        AudioApplicationError::Decode(_) => (
+            "AUDIO_FORMAT_UNSUPPORTED",
+            "Este arquivo não pôde ser decodificado como áudio.",
+            true,
+            None,
+        ),
         AudioApplicationError::MissingAudioFile(id) => (
             "AUDIO_FILE_MISSING",
             "O arquivo de áudio não está disponível no diretório configurado.",
