@@ -169,6 +169,37 @@ describe("useSessionAudioRuntime", () => {
     });
   });
 
+  it("isolates one scene configuration failure from the rest of the session", async () => {
+    vi.mocked(api.getSceneAudioConfiguration).mockImplementation((sceneId) =>
+      sceneId === "scene-1"
+        ? Promise.reject(new Error("corrupt scene configuration"))
+        : Promise.resolve({
+            sceneId,
+            audioObjectIds: [],
+            audioListIds: [],
+            audioCompositionIds: [],
+          }),
+    );
+    const { result } = renderHook(() =>
+      useSessionAudioRuntime(
+        session,
+        scenes,
+        testId.scene("scene-1"),
+        testId.sceneLevel("level-1"),
+      ),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await waitFor(() =>
+      expect(result.current.snapshot?.sceneId).toBe("scene-1"),
+    );
+
+    expect(result.current.error).toMatchObject({
+      code: "AUDIO_SCENE_CONFIGURATION_LOAD_FAILED",
+    });
+    expect(result.current.diagnostics).toHaveLength(1);
+  });
+
   it("applies volume changes immediately and persists only the settled value", async () => {
     const { result } = renderHook(() =>
       useSessionAudioRuntime(

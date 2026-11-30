@@ -363,12 +363,26 @@ This decision keeps high-frequency runtime operations such as pause, resume, gai
 
 ## Decoded Audio Cache
 
-Each Mixer owns a cache of decoded `AudioBuffer`s. The cache has an explicit
+The Mixer uses a hybrid playback path. Short clips use decoded `AudioBuffer`s.
+Long assets use `HTMLMediaElement`s connected to the same Web Audio gain graph,
+including assets with a loop region or loop crossfade, so their encoded data can
+be streamed without retaining the complete decoded PCM file.
+
+Each Mixer owns a cache for decoded `AudioBuffer`s. The cache has an explicit
 byte limit calculated from decoded PCM size and evicts the least recently used
 buffers first. A buffer used by an active Playback Instance stays pinned until
-that playback finishes, so eviction never invalidates active audio. Streaming
-and peak extraction outside the WebView remain future options that require
-measurement before implementation.
+that playback finishes, so eviction never invalidates active audio. Pending
+buffer requests are aborted when their owning Mixer is disposed.
+
+Waveform peaks are decoded and reduced in Rust. The frontend receives only the
+bounded peak bins and duration; it does not create another full `AudioBuffer`
+for visualization.
+
+Streamed loops monitor the media position and return to the configured loop
+start at the loop boundary. A streamed crossfade alternates two media elements
+for the same asset and automates their per-source gains. Finishing the playback
+stops that alternation and lets the active element continue through the outro to
+the configured object end.
 
 ## Loop Crossfade
 
@@ -376,7 +390,11 @@ Loop crossfade is required in the initial implementation.
 
 When `loop_crossfade_duration_us` is zero or absent, normal Web Audio loop behavior may be used.
 
-When crossfade is enabled, `PlaybackInstance` may schedule overlapping `AudioBufferSourceNode`s and automate their gains so that the outgoing loop iteration fades out while the next iteration begins at the loop start and fades in.
+When crossfade is enabled, a buffered `PlaybackInstance` schedules overlapping
+`AudioBufferSourceNode`s. A streaming instance alternates two
+`HTMLMediaElement`s. Both automate per-source gains so that the outgoing loop
+iteration fades out while the next iteration begins at the loop start and fades
+in.
 
 Scheduling and logical playback position use the same effective cycle:
 

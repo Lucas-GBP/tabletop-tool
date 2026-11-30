@@ -46,6 +46,14 @@ pub struct AudioAssetDto {
 
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct AudioPeaksDto {
+    #[specta(type = specta_typescript::Number)]
+    pub duration_us: i64,
+    pub peaks: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AudioObjectDto {
     pub id: String,
     pub name: String,
@@ -279,6 +287,23 @@ pub(crate) async fn resolve_asset_path(
         .await
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| audio_application_error("resolve_asset_path", error))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn get_audio_peaks(
+    state: State<'_, AppState>,
+    relative_path: String,
+    peak_count: u32,
+) -> Result<AudioPeaksDto, AppErrorDto> {
+    let peak_count = usize::try_from(peak_count).unwrap_or(2_000);
+    application::audio::get_audio_peaks(&state, &relative_path, peak_count)
+        .await
+        .map(|result| AudioPeaksDto {
+            duration_us: result.duration_us,
+            peaks: result.peaks.into_iter().map(f64::from).collect(),
+        })
+        .map_err(|error| audio_application_error("get_audio_peaks", error))
 }
 
 #[tauri::command]

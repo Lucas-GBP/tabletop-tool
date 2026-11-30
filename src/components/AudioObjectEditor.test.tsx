@@ -6,11 +6,8 @@ import { api } from "@/api";
 import { testId } from "@/test/ids";
 import { AudioObjectEditor } from "./AudioObjectEditor";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  convertFileSrc: vi.fn(() => "asset://rain"),
-}));
 vi.mock("@/api", () => ({
-  api: { resolveAssetPath: vi.fn() },
+  api: { resolveAssetPath: vi.fn(), getAudioPeaks: vi.fn() },
   ApplicationError: class extends Error {},
   ApplicationTimeoutError: class extends Error {},
 }));
@@ -48,19 +45,6 @@ const library: AudioLibraryDto = {
   settings: { masterVolumeDb: 0 },
 };
 
-class DecodeAudioContext {
-  decodeAudioData() {
-    return Promise.resolve({
-      duration: 5,
-      getChannelData: () => new Float32Array(800),
-    } as unknown as AudioBuffer);
-  }
-
-  close() {
-    return Promise.resolve();
-  }
-}
-
 describe("AudioObjectEditor", () => {
   const save = vi.fn().mockResolvedValue(undefined);
   const close = vi.fn();
@@ -68,17 +52,11 @@ describe("AudioObjectEditor", () => {
   beforeEach(() => {
     save.mockClear();
     close.mockClear();
-    vi.stubGlobal("AudioContext", DecodeAudioContext);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() =>
-        Promise.resolve({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)),
-        } as Response),
-      ),
-    );
     vi.mocked(api.resolveAssetPath).mockResolvedValue("C:/assets/rain.wav");
+    vi.mocked(api.getAudioPeaks).mockResolvedValue({
+      durationUs: 5_000_000,
+      peaks: Array.from({ length: 80 }, () => 0),
+    });
   });
 
   afterEach(() => {
@@ -117,9 +95,8 @@ describe("AudioObjectEditor", () => {
   });
 
   it("keeps a waveform decode failure visible beside the editor", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => Promise.reject(new Error("decode failed"))),
+    vi.mocked(api.getAudioPeaks).mockRejectedValueOnce(
+      new Error("decode failed"),
     );
     renderEditor();
 

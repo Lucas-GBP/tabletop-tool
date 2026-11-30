@@ -12,6 +12,7 @@ interface AudioBufferLoaderOptions {
 
 interface CacheEntry {
   readonly promise: Promise<AudioBuffer>;
+  readonly controller: AbortController;
   buffer?: AudioBuffer;
   decodedBytes: number;
   lastUsed: number;
@@ -34,6 +35,7 @@ export class AudioBufferLoader {
   readonly #cache = new Map<string, CacheEntry>();
   #decodedBytes = 0;
   #usageSequence = 0;
+  #disposed = false;
 
   constructor({
     context,
@@ -60,21 +62,34 @@ export class AudioBufferLoader {
   }
 
   async acquire(file: AudioAssetDto): Promise<AudioBufferLease> {
+    if (this.#disposed) {
+      throw new RuntimeError({
+        code: "AUDIO_LOADER_DISPOSED",
+        message: "O carregador de áudio já foi encerrado.",
+        operation: "load_audio_file",
+        entityId: file.relativePath,
+        recoverable: true,
+      });
+    }
     const key = file.relativePath;
     let entry = this.#cache.get(key);
     if (!entry) {
-      const loading = this.#load(file).catch((cause: unknown) => {
-        this.#cache.delete(key);
-        throw normalizeRuntimeError(cause, {
-          code: "AUDIO_LOAD_FAILED",
-          message: `Não foi possível carregar ${file.name}.`,
-          operation: "load_audio_file",
-          entityId: key,
-          recoverable: true,
-        });
-      });
+      const controller = new AbortController();
+      const loading = this.#load(file, controller.signal).catch(
+        (cause: unknown) => {
+          this.#cache.delete(key);
+          throw normalizeRuntimeError(cause, {
+            code: "AUDIO_LOAD_FAILED",
+            message: `Não foi possível carregar ${file.name}.`,
+            operation: "load_audio_file",
+            entityId: key,
+            recoverable: true,
+          });
+        },
+      );
       const createdEntry: CacheEntry = {
         promise: loading,
+        controller,
         decodedBytes: 0,
         lastUsed: ++this.#usageSequence,
         pins: 0,
@@ -97,6 +112,15 @@ export class AudioBufferLoader {
     entry.lastUsed = ++this.#usageSequence;
     try {
       const buffer = await entry.promise;
+      if (this.#disposed) {
+        throw new RuntimeError({
+          code: "AUDIO_LOADER_DISPOSED",
+          message: "O carregamento foi cancelado porque o áudio foi encerrado.",
+          operation: "load_audio_file",
+          entityId: file.relativePath,
+          recoverable: true,
+        });
+      }
       let released = false;
       return {
         buffer,
@@ -120,9 +144,17 @@ export class AudioBufferLoader {
     }
   }
 
-  async #load(file: AudioAssetDto) {
+  dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    for (const entry of this.#cache.values()) entry.controller.abort();
+    this.#cache.clear();
+    this.#decodedBytes = 0;
+  }
+
+  async #load(file: AudioAssetDto, signal: AbortSignal) {
     const path = await this.#resolvePath(file.relativePath);
-    const response = await this.#fetcher(this.#assetUrl(path));
+    const response = await this.#fetcher(this.#assetUrl(path), { signal });
     if (!response.ok) {
       throw new RuntimeError({
         code: "AUDIO_LOAD_FAILED",

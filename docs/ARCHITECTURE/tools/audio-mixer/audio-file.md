@@ -72,9 +72,9 @@ isolated from the Scene runtime and unrelated playbacks.
 
 General settings own the absolute asset root. Rust application code owns
 recursive discovery, probing, safe relative-path resolution, and persistent
-validation. The Core Domain does not know that audio files exist. TypeScript
-receives transient metadata and requests a resolved path only for waveform
-display or playback.
+validation and bounded waveform-peak extraction. The Core Domain does not know
+that audio files exist. TypeScript receives transient metadata and compact peak
+bins, and requests a resolved path only for playback.
 
 ## Related components
 

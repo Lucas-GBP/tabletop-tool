@@ -8,7 +8,13 @@ describe("AudioBufferLoader", () => {
   it("calls the browser fetch function with a valid receiver", async () => {
     const bytes = new ArrayBuffer(4);
     const decoded = audioBuffer(1);
-    const fetchMock = vi.fn(function (this: unknown) {
+    const fetchMock = vi.fn(function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) {
+      void input;
+      void init;
       if (this !== undefined && this !== globalThis) {
         throw new TypeError("Illegal invocation");
       }
@@ -25,7 +31,9 @@ describe("AudioBufferLoader", () => {
     const lease = await loader.acquire(file("example.mp3"));
 
     expect(lease.buffer).toBe(decoded);
-    expect(fetchMock).toHaveBeenCalledWith("asset://C:/audio/example.mp3");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("asset://C:/audio/example.mp3");
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
     expect(decodeAudioData).toHaveBeenCalledWith(bytes);
     lease.release();
   });
@@ -83,6 +91,30 @@ describe("AudioBufferLoader", () => {
     first.release();
     loader.clear();
     expect(loader.stats).toMatchObject({ entries: 0, decodedBytes: 0 });
+  });
+
+  it("aborts an in-flight request when disposed", async () => {
+    let receivedSignal: AbortSignal | undefined;
+    const loader = new AudioBufferLoader({
+      context: { decodeAudioData: vi.fn() } as unknown as BaseAudioContext,
+      resolvePath: (path) => Promise.resolve(path),
+      fetcher: vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        receivedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          receivedSignal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError")),
+          );
+        });
+      }),
+      assetUrl: (path) => path,
+    });
+
+    const loading = loader.acquire(file("long.wav"));
+    await Promise.resolve();
+    loader.dispose();
+
+    await expect(loading).rejects.toMatchObject({ code: "AUDIO_LOAD_FAILED" });
+    expect(receivedSignal?.aborted).toBe(true);
   });
 });
 

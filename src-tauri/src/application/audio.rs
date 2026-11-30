@@ -24,6 +24,7 @@ pub enum AudioApplicationError {
     Validation(AudioValidationError),
     Repository(AudioRepositoryError),
     FileSystem(io::Error),
+    Decode(String),
     MissingAudioFile(String),
     InvalidAssetDirectory,
     InvalidReference(&'static str),
@@ -38,6 +39,7 @@ impl fmt::Display for AudioApplicationError {
             Self::FileSystem(error) => {
                 write!(formatter, "audio filesystem operation failed: {error}")
             }
+            Self::Decode(error) => write!(formatter, "audio decoding failed: {error}"),
             Self::MissingAudioFile(id) => write!(formatter, "audio file {id} is unavailable"),
             Self::InvalidAssetDirectory => {
                 formatter.write_str("asset directory does not exist or is not a directory")
@@ -146,6 +148,19 @@ pub async fn resolve_asset_path(
     }
     Ok(path)
 }
+
+pub async fn get_audio_peaks(
+    state: &AppState,
+    relative_path: &str,
+    peak_count: usize,
+) -> Result<assets::AudioPeaks, AudioApplicationError> {
+    let path = resolve_asset_path(state, relative_path).await?;
+    tokio::task::spawn_blocking(move || assets::extract_audio_peaks(&path, peak_count))
+        .await
+        .map_err(|error| io::Error::other(format!("peak extraction task failed: {error}")))?
+        .map_err(|error| AudioApplicationError::Decode(error.to_string()))
+}
+
 pub async fn create_audio_object(
     state: &AppState,
     definition: AudioObjectDefinition,

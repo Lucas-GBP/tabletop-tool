@@ -129,6 +129,8 @@ export const api = {
     unwrapMutation(commands.configureAssetDirectory(directory)),
   resolveAssetPath: (relativePath: string) =>
     unwrapQuery(commands.resolveAssetPath(relativePath)),
+  getAudioPeaks: (relativePath: string, peakCount = 600) =>
+    unwrapLongQuery(commands.getAudioPeaks(relativePath, peakCount)),
   createAudioObject: (input: AudioObjectInputDto) =>
     unwrapMutation(commands.createAudioObject(input)),
   updateAudioObject: (

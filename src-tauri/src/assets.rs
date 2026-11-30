@@ -6,7 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 use symphonia::core::{
-    codecs::CODEC_TYPE_NULL, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions,
+    audio::SampleBuffer,
+    codecs::{DecoderOptions, CODEC_TYPE_NULL},
+    errors::Error as SymphoniaError,
+    formats::FormatOptions,
+    io::MediaSourceStream,
+    meta::MetadataOptions,
     probe::Hint,
 };
 
@@ -32,6 +37,113 @@ pub struct AudioAssetScanWarning {
 pub struct AudioAssetScanResult {
     pub assets: Vec<AudioAsset>,
     pub warnings: Vec<AudioAssetScanWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioPeaks {
+    pub duration_us: i64,
+    pub peaks: Vec<f32>,
+}
+
+#[derive(Debug)]
+pub enum AudioPeakError {
+    Open(std::io::Error),
+    Unsupported,
+    Decode(SymphoniaError),
+}
+
+impl std::fmt::Display for AudioPeakError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(error) => write!(formatter, "audio file could not be opened: {error}"),
+            Self::Unsupported => formatter.write_str("audio stream is unsupported"),
+            Self::Decode(error) => write!(formatter, "audio stream could not be decoded: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioPeakError {}
+
+pub fn extract_audio_peaks(path: &Path, peak_count: usize) -> Result<AudioPeaks, AudioPeakError> {
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let source = fs::File::open(path).map_err(AudioPeakError::Open)?;
+    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(&extension);
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(AudioPeakError::Decode)?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or(AudioPeakError::Unsupported)?;
+    let track_id = track.id;
+    let parameters = track.codec_params.clone();
+    let total_frames = parameters.n_frames.ok_or(AudioPeakError::Unsupported)?;
+    let time_base = parameters.time_base.ok_or(AudioPeakError::Unsupported)?;
+    let time = time_base.calc_time(total_frames);
+    let duration_us = u128::from(time.seconds)
+        .checked_mul(1_000_000)
+        .and_then(|value| value.checked_add((time.frac * 1_000_000.0).round() as u128))
+        .and_then(|value| i64::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or(AudioPeakError::Unsupported)?;
+    let peak_count = peak_count.clamp(1, 2_000);
+    let mut peaks = vec![0.0_f32; peak_count];
+    let mut decoded_frames = 0_u64;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&parameters, &DecoderOptions::default())
+        .map_err(AudioPeakError::Decode)?;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => return Err(AudioPeakError::Unsupported),
+            Err(error) => return Err(AudioPeakError::Decode(error)),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => return Err(AudioPeakError::Decode(error)),
+        };
+        let specification = *decoded.spec();
+        let frames = decoded.frames();
+        let mut samples = SampleBuffer::<f32>::new(frames as u64, specification);
+        samples.copy_interleaved_ref(decoded);
+        let channels = specification.channels.count();
+        for frame in samples.samples().chunks_exact(channels) {
+            let index = usize::try_from(
+                decoded_frames.saturating_mul(peak_count as u64) / total_frames.max(1),
+            )
+            .unwrap_or(peak_count - 1)
+            .min(peak_count - 1);
+            let peak = frame
+                .iter()
+                .fold(0.0_f32, |current, sample| current.max(sample.abs()));
+            peaks[index] = peaks[index].max(peak);
+            decoded_frames = decoded_frames.saturating_add(1);
+        }
+    }
+
+    Ok(AudioPeaks { duration_us, peaks })
 }
 
 pub fn scan_audio_directory(root: &Path) -> AudioAssetScanResult {
@@ -204,6 +316,19 @@ mod tests {
         assert!(result.assets.is_empty());
         assert_eq!(result.warnings.len(), 1);
         assert_eq!(result.warnings[0].code, "AUDIO_ASSET_DIRECTORY_UNREADABLE");
+    }
+
+    #[test]
+    fn extracts_bounded_peaks_without_retaining_decoded_audio() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("wave.wav");
+        fs::write(&path, silent_wav()).unwrap();
+
+        let result = extract_audio_peaks(&path, 32).unwrap();
+
+        assert_eq!(result.peaks.len(), 32);
+        assert!(result.duration_us > 0);
+        assert!(result.peaks.iter().all(|peak| *peak <= 1.0));
     }
 
     fn silent_wav() -> Vec<u8> {

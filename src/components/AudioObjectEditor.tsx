@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import type { AudioAssetDto, AudioObjectDto, AudioObjectInputDto } from "@/api";
 import { api } from "@/api";
 import { asAudioObjectId } from "@/types";
@@ -13,7 +12,6 @@ import { WorkspaceFeedback } from "./WorkspaceFeedback";
 import { applicationErrorMessage } from "@/lib";
 import {
   AudioMixer,
-  audioBufferDurationUs,
   clamp,
   fitAudioObjectToDuration,
 } from "@/tools/audio-mixer";
@@ -574,28 +572,7 @@ function inputFromObject(object: AudioObjectDto): AudioObjectInputDto {
 }
 
 async function loadPeaks(relativePath: string) {
-  const path = await api.resolveAssetPath(relativePath);
-  const response = await fetch(convertFileSrc(path));
-  if (!response.ok)
-    throw new Error("Não foi possível carregar a forma de onda.");
-  const context = new AudioContext();
-  try {
-    const buffer = await context.decodeAudioData(await response.arrayBuffer());
-    const channel = buffer.getChannelData(0);
-    const count = Math.min(600, Math.max(80, Math.floor(channel.length / 256)));
-    const size = Math.max(1, Math.floor(channel.length / count));
-    const peaks = Array.from({ length: count }, (_, index) => {
-      let peak = 0;
-      const end = Math.min(channel.length, (index + 1) * size);
-      for (let cursor = index * size; cursor < end; cursor += 1) {
-        peak = Math.max(peak, Math.abs(channel[cursor] ?? 0));
-      }
-      return peak;
-    });
-    return { peaks, durationUs: audioBufferDurationUs(buffer) };
-  } finally {
-    await context.close();
-  }
+  return api.getAudioPeaks(relativePath);
 }
 
 const toSeconds = (value: number) =>

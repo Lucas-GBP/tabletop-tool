@@ -3,6 +3,7 @@ import type {
   AudioCueReference,
   PlaybackInfo,
 } from "./types";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { RuntimeError, normalizeRuntimeError } from "@/runtime";
 import { decibelsToGain } from "./audioMath";
 import {
@@ -12,6 +13,10 @@ import {
 import { AudioBufferLoader } from "./AudioBufferLoader";
 import { AudioListSelector } from "./AudioListSelector";
 import { PlaybackInstance } from "./PlaybackInstance";
+import {
+  StreamingPlaybackInstance,
+  type StreamingPlaybackInstanceOptions,
+} from "./StreamingPlaybackInstance";
 import { asPlaybackId } from "@/types";
 import type { AudioListId, PlaybackId } from "@/types";
 
@@ -22,7 +27,19 @@ interface AudioMixerOptions {
   contextFactory?: () => AudioContext;
   random?: () => number;
   loaderFactory?: (context: AudioContext) => AudioBufferLoader;
+  streamingPlaybackFactory?: (
+    options: StreamingPlaybackInstanceOptions,
+  ) => StartablePlayback;
+  assetUrl?: (path: string) => string;
+  supportsMediaType?: (mediaType: string) => boolean;
 }
+
+type ManagedPlayback = Pick<
+  PlaybackInstance,
+  "info" | "pause" | "resume" | "seek" | "stop" | "finish" | "dispose"
+>;
+
+type StartablePlayback = ManagedPlayback & { start(): Promise<void> };
 
 export class AudioMixer {
   readonly #definitions: AudioDefinitions;
@@ -31,7 +48,12 @@ export class AudioMixer {
   readonly #selector: AudioListSelector;
   readonly #loaderFactory:
     ((context: AudioContext) => AudioBufferLoader) | undefined;
-  readonly #playbacks = new Map<PlaybackId, PlaybackInstance>();
+  readonly #playbacks = new Map<PlaybackId, ManagedPlayback>();
+  readonly #streamingPlaybackFactory: (
+    options: StreamingPlaybackInstanceOptions,
+  ) => StartablePlayback;
+  readonly #assetUrl: (path: string) => string;
+  readonly #supportsMediaType: (mediaType: string) => boolean;
   #context: AudioContext | null = null;
   #masterGain: GainNode | null = null;
   #loader: AudioBufferLoader | null = null;
@@ -45,6 +67,10 @@ export class AudioMixer {
     contextFactory = defaultContextFactory,
     random,
     loaderFactory,
+    streamingPlaybackFactory = (options) =>
+      new StreamingPlaybackInstance(options),
+    assetUrl = convertFileSrc,
+    supportsMediaType = browserSupportsMediaType,
   }: AudioMixerOptions) {
     this.#definitions = definitions;
     this.#masterVolumeDb = masterVolumeDb;
@@ -52,6 +78,9 @@ export class AudioMixer {
     this.#contextFactory = contextFactory;
     this.#selector = new AudioListSelector(random);
     this.#loaderFactory = loaderFactory;
+    this.#streamingPlaybackFactory = streamingPlaybackFactory;
+    this.#assetUrl = assetUrl;
+    this.#supportsMediaType = supportsMediaType;
   }
 
   get activated() {
@@ -89,7 +118,24 @@ export class AudioMixer {
           recoverable: true,
         });
       }
+      if (!this.#supportsMediaType(file.mediaType)) {
+        throw new RuntimeError({
+          code: "AUDIO_FORMAT_UNSUPPORTED",
+          message:
+            "Este formato de áudio não é compatível com o sistema atual.",
+          operation: "play_audio_cue",
+          entityId: file.relativePath,
+          recoverable: true,
+        });
+      }
+      if (shouldStream(file)) {
+        return await this.#playStreaming(file, object);
+      }
       const lease = await this.#loader!.acquire(file);
+      if (this.#disposed) {
+        lease.release();
+        throw disposedError("play_audio_cue");
+      }
       const buffer = lease.buffer;
       const id = asPlaybackId(crypto.randomUUID());
       try {
@@ -184,9 +230,41 @@ export class AudioMixer {
     this.#disposed = true;
     for (const playback of [...this.#playbacks.values()]) playback.dispose();
     this.#playbacks.clear();
-    this.#loader?.clear();
+    this.#loader?.dispose();
     this.#masterGain?.disconnect();
     if (this.#context) void this.#context.close();
+  }
+
+  async #playStreaming(
+    file: AudioDefinitions["files"][number],
+    object: AudioDefinitions["objects"][number],
+  ) {
+    const path = await this.#resolveFilePath(file.relativePath);
+    if (this.#disposed) throw disposedError("play_audio_cue");
+    const id = asPlaybackId(crypto.randomUUID());
+    const playback = this.#streamingPlaybackFactory({
+      id,
+      context: this.#context!,
+      output: this.#masterGain!,
+      sourceUrl: this.#assetUrl(path),
+      expectedDurationUs: file.durationUs,
+      definition: object,
+      onFinished: (finishedId) => this.#playbacks.delete(finishedId),
+    });
+    this.#playbacks.set(id, playback);
+    try {
+      await playback.start();
+      if (this.#disposed) {
+        playback.dispose();
+        throw disposedError("play_audio_cue");
+      }
+      return id;
+    } catch (cause) {
+      this.#playbacks.delete(id);
+      playback.dispose();
+      if (this.#disposed) throw disposedError("play_audio_cue");
+      throw cause;
+    }
   }
 
   #resolveCue(cue: AudioCueReference) {
@@ -265,6 +343,35 @@ export class AudioMixer {
       });
     }
   }
+}
+
+const maxBufferedDecodedBytes = 64 * 1024 * 1024;
+const assumedDecodedBytesPerSecond =
+  48_000 * 2 * Float32Array.BYTES_PER_ELEMENT;
+
+function shouldStream(file: AudioDefinitions["files"][number]) {
+  return isLargeDecodedAsset(file);
+}
+
+function isLargeDecodedAsset(file: AudioDefinitions["files"][number]) {
+  const estimatedDecodedBytes =
+    (file.durationUs / 1_000_000) * assumedDecodedBytesPerSecond;
+  return estimatedDecodedBytes > maxBufferedDecodedBytes;
+}
+
+function browserSupportsMediaType(mediaType: string) {
+  if (typeof document === "undefined") return true;
+  const audio = document.createElement("audio");
+  return audio.canPlayType(mediaType) !== "";
+}
+
+function disposedError(operation: string) {
+  return new RuntimeError({
+    code: "AUDIO_MIXER_DISPOSED",
+    message: "O sistema de áudio já foi encerrado.",
+    operation,
+    recoverable: false,
+  });
 }
 
 const assetDurationToleranceUs = 50_000;

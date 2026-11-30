@@ -39,6 +39,18 @@ describe("AudioMixer", () => {
     expect(mixer.activePlaybacks).toHaveLength(0);
   });
 
+  it("reports an unsupported WebView media type before loading the file", async () => {
+    const { mixer, loader } = createFixture({ supportsMediaType: () => false });
+
+    await expect(
+      mixer.play({ kind: "audioObject", id: testId.audioObject("audio-1") }),
+    ).rejects.toMatchObject({
+      code: "AUDIO_FORMAT_UNSUPPORTED",
+      recoverable: true,
+    });
+    expect(loader.acquire).not.toHaveBeenCalled();
+  });
+
   it("releases pinned buffers when the mixer is disposed", async () => {
     const release = vi.fn();
     const { mixer, loader } = createFixture({ release });
@@ -50,8 +62,104 @@ describe("AudioMixer", () => {
     mixer.dispose();
 
     expect(release).toHaveBeenCalledOnce();
-    expect(loader.clear.mock.calls).toHaveLength(1);
+    expect(loader.dispose.mock.calls).toHaveLength(1);
     expect(mixer.activePlaybacks).toHaveLength(0);
+  });
+
+  it("does not create a playback when disposal wins an in-flight decode", async () => {
+    const pending = deferred<{ buffer: AudioBuffer; release: () => void }>();
+    const release = vi.fn();
+    const { mixer, loader, createBufferSource } = createFixture();
+    loader.acquire.mockReturnValueOnce(pending.promise);
+
+    const playing = mixer.play({
+      kind: "audioObject",
+      id: testId.audioObject("audio-1"),
+    });
+    await Promise.resolve();
+    mixer.dispose();
+    pending.resolve({ buffer: audioBuffer(1), release });
+
+    await expect(playing).rejects.toMatchObject({
+      code: "AUDIO_MIXER_DISPOSED",
+    });
+    expect(release).toHaveBeenCalledOnce();
+    expect(createBufferSource).not.toHaveBeenCalled();
+  });
+
+  it("streams a long non-looping asset without acquiring an AudioBuffer", async () => {
+    const start = vi.fn().mockResolvedValue(undefined);
+    const playback = {
+      info: {
+        id: testId.playback("stream-1"),
+        audioObjectId: testId.audioObject("audio-1"),
+        name: "Rain",
+        state: "playing" as const,
+        positionUs: 0,
+      },
+      start,
+      pause: vi.fn(),
+      resume: vi.fn(),
+      seek: vi.fn(),
+      stop: vi.fn(),
+      finish: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const streamingPlaybackFactory = vi.fn(() => playback);
+    const { mixer, loader } = createFixture({
+      file: audioFile({ durationUs: 600_000_000 }),
+      object: audioObject({ endTimeUs: 600_000_000 }),
+      streamingPlaybackFactory,
+    });
+
+    await mixer.play({
+      kind: "audioObject",
+      id: testId.audioObject("audio-1"),
+    });
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(streamingPlaybackFactory).toHaveBeenCalledOnce();
+    expect(loader.acquire).not.toHaveBeenCalled();
+  });
+
+  it("streams a long loop without allocating its complete decoded buffer", async () => {
+    const start = vi.fn().mockResolvedValue(undefined);
+    const playback = {
+      info: {
+        id: testId.playback("stream-loop-1"),
+        audioObjectId: testId.audioObject("audio-1"),
+        name: "Rain",
+        state: "playing" as const,
+        positionUs: 0,
+      },
+      start,
+      pause: vi.fn(),
+      resume: vi.fn(),
+      seek: vi.fn(),
+      stop: vi.fn(),
+      finish: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const streamingPlaybackFactory = vi.fn(() => playback);
+    const { mixer, loader } = createFixture({
+      file: audioFile({ durationUs: 600_000_000 }),
+      object: audioObject({
+        endTimeUs: 600_000_000,
+        startLoopTimeUs: 10_000_000,
+        endLoopTimeUs: 590_000_000,
+        loopCrossfadeDurationUs: 2_000_000,
+      }),
+      streamingPlaybackFactory,
+    });
+
+    await mixer.play({
+      kind: "audioObject",
+      id: testId.audioObject("audio-1"),
+    });
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(streamingPlaybackFactory).toHaveBeenCalledOnce();
+    expect(loader.acquire).not.toHaveBeenCalled();
   });
 });
 
@@ -61,10 +169,25 @@ function createFixture(
     object?: AudioObjectDto;
     buffer?: AudioBuffer;
     release?: ReturnType<typeof vi.fn>;
+    streamingPlaybackFactory?: NonNullable<
+      ConstructorParameters<typeof AudioMixer>[0]["streamingPlaybackFactory"]
+    >;
+    supportsMediaType?: (mediaType: string) => boolean;
   } = {},
 ) {
   const masterGain = gainNode();
   const playbackGains: ReturnType<typeof gainNode>[] = [];
+  const createBufferSource = vi.fn(() => ({
+    buffer: null,
+    loop: false,
+    loopStart: 0,
+    loopEnd: 0,
+    onended: null,
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+  }));
   const context = {
     currentTime: 2,
     state: "running",
@@ -80,17 +203,7 @@ function createFixture(
       playbackGains.push(gain);
       return gain;
     }),
-    createBufferSource: vi.fn(() => ({
-      buffer: null,
-      loop: false,
-      loopStart: 0,
-      loopEnd: 0,
-      onended: null,
-      connect: vi.fn(),
-      disconnect: vi.fn(),
-      start: vi.fn(),
-      stop: vi.fn(),
-    })),
+    createBufferSource,
   } as unknown as AudioContext;
   const release = options.release ?? vi.fn();
   const loader = {
@@ -99,7 +212,8 @@ function createFixture(
       release,
     }),
     clear: vi.fn(),
-  } as unknown as AudioBufferLoader & { clear: ReturnType<typeof vi.fn> };
+    dispose: vi.fn(),
+  };
   const mixer = new AudioMixer({
     definitions: {
       files: [options.file ?? audioFile()],
@@ -110,9 +224,20 @@ function createFixture(
     masterVolumeDb: 0,
     resolveFilePath: (path) => Promise.resolve(path),
     contextFactory: () => context,
-    loaderFactory: () => loader,
+    loaderFactory: () => loader as unknown as AudioBufferLoader,
+    supportsMediaType: options.supportsMediaType ?? (() => true),
+    assetUrl: (path) => `asset://${path}`,
+    streamingPlaybackFactory: options.streamingPlaybackFactory,
   });
-  return { mixer, context, masterGain, loader };
+  return { mixer, context, masterGain, loader, createBufferSource };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
 }
 
 function gainNode() {

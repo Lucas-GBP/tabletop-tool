@@ -17,6 +17,7 @@ export type AppErrorDto = Wire.AppErrorDto;
 export type AppSettingsDto = Wire.AppSettingsDto;
 export type AudioAssetDto = Wire.AudioAssetDto;
 export type AudioAssetScanWarningDto = Wire.AudioAssetScanWarningDto;
+export type AudioPeaksDto = Override<Wire.AudioPeaksDto, { peaks: number[] }>;
 export type AudioListSelectionModeDto = Wire.AudioListSelectionModeDto;
 export type AudioMixerSettingsDto = Wire.AudioMixerSettingsDto;
 export type DisableBehaviorDto = Wire.DisableBehaviorDto;
@@ -149,4 +150,6 @@ export type PublicIpc<T> = T extends Wire.CoreSnapshotDto
       ? SceneAudioConfigurationDto
       : T extends Wire.SceneLevelAudioConfigurationDto
         ? SceneLevelAudioConfigurationDto
-        : T;
+        : T extends Wire.AudioPeaksDto
+          ? AudioPeaksDto
+          : T;
